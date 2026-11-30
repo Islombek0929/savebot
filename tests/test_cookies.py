@@ -93,3 +93,13 @@ async def test_downloader_rotates_then_anonymous(cfg, pool, tmp_path, monkeypatc
     used.clear()
     await dl.download("https://www.instagram.com/reel/y/", "video", str(workdir))
     assert used == [None]  # o'lgan cookies qayta sinalmaydi
+
+
+def test_dead_state_survives_restart(pool, tmp_path):
+    a = str(tmp_path / "cookies" / "a.txt")
+    pool.mark_dead(a, "instagram", "HTTP Error 401: Unauthorized")
+    fresh = CookiePool(dirs=[str(tmp_path / "cookies")], upload_dir=str(tmp_path / "data" / "cookies"))
+    assert {os.path.basename(fresh.pick("instagram")) for _ in range(3)} == {"b.txt"}
+    assert os.path.basename(fresh.pick("youtube")) == "a.txt"
+    os.utime(a, (os.path.getmtime(a) + 10,) * 2)  # fayl yangilansa — yana ishlatiladi
+    assert "a.txt" in {os.path.basename(fresh.pick("instagram")) for _ in range(4)}

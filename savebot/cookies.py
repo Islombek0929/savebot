@@ -12,6 +12,7 @@ Fayl yangilansa (o'zgarish vaqti boshqacha bo'lsa) — chetlash avtomatik bekor 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -106,7 +107,12 @@ class CookiePool:
         self.upload_dir = upload_dir
         self.extra_files = [f for f in (extra_files or []) if f]
         self._files: dict[str, _FileInfo] = {}
+        # (fayl, o'zgarish vaqti, platforma) -> (qachongacha, sabab, qachon) — vaqtlar time.time().
+        # Diskka (data/cookies/.dead.json) yoziladi: qayta ishga tushirilganda o'lik fayllar
+        # yana "tirik" deb hisoblanib qolmasin.
         self._dead: dict[tuple[str, float, str], tuple[float, str, float]] = {}
+        self._dead_file = os.path.join(upload_dir, ".dead.json") if upload_dir else None
+        self._load_dead()
         self._uses: dict[tuple[str, str], int] = {}
         self.notifier: Callable[[str], Awaitable[None]] | None = None
 
@@ -145,9 +151,37 @@ class CookiePool:
         return any(_domain_match(d, want) for d in info.domains
                    for want in PLATFORM_DOMAINS.get(platform, ()))
 
+    def _load_dead(self) -> None:
+        if not self._dead_file or not os.path.isfile(self._dead_file):
+            return
+        try:
+            with open(self._dead_file, encoding="utf-8") as f:
+                items = json.load(f)
+            for it in items:
+                if os.path.isfile(it["path"]) and it["until"] > time.time():
+                    self._dead[(it["path"], float(it["mtime"]), it["platform"])] = (
+                        float(it["until"]), it.get("reason", ""), float(it.get("since") or 0))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log.warning("Cookies holatini o'qib bo'lmadi: %s", e)
+
+    def _save_dead(self) -> None:
+        if not self._dead_file:
+            return
+        now = time.time()
+        items = [{"path": k[0], "mtime": k[1], "platform": k[2], "until": v[0], "reason": v[1],
+                  "since": v[2]} for k, v in self._dead.items() if v[0] > now]
+        try:
+            os.makedirs(os.path.dirname(self._dead_file), exist_ok=True)
+            tmp = self._dead_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(items, f)
+            os.replace(tmp, self._dead_file)
+        except OSError as e:
+            log.warning("Cookies holatini saqlab bo'lmadi: %s", e)
+
     def _dead_entry(self, info: _FileInfo, platform: str):
         entry = self._dead.get((info.path, info.mtime, platform))
-        if entry and entry[0] > time.monotonic():
+        if entry and entry[0] > time.time():
             return entry
         return None
 
@@ -175,9 +209,10 @@ class CookiePool:
         hard = _is_hard(detail)
         key = (path, info.mtime, platform)
         already = self._dead_entry(info, platform) is not None
-        self._dead[key] = (time.monotonic() + (HARD_DEAD if hard else SOFT_DEAD),
+        self._dead[key] = (time.time() + (HARD_DEAD if hard else SOFT_DEAD),
                            detail.strip().splitlines()[-1][:200] if detail.strip() else "",
                            time.time())
+        self._save_dead()
         log.warning("Cookies %s (%s) chetlandi: %s", os.path.basename(path), platform, detail[:150])
         if hard and not already and self.notifier:
             alive = sum(1 for f in self._scan()
